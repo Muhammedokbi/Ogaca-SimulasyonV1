@@ -1,0 +1,747 @@
+import pygame
+import socket
+import cv2
+import numpy as np
+from queue import PriorityQueue
+import time
+import logging
+import math
+import copy
+
+# === LOGGING SETUP ===
+logging.basicConfig(filename='debug.log', level=logging.DEBUG, 
+                    format='%(asctime)s - %(levelname)s - %(message)s')
+
+# === CONFIGURATION ===
+HOST = '127.0.0.1'
+PORT = 5000
+WINDOW_WIDTH = 800
+WINDOW_HEIGHT = 600
+UNITY_X_MIN = -500
+UNITY_X_MAX = 500
+UNITY_Z_MIN = -500
+UNITY_Z_MAX = 500
+GRID_SIZE = 12  # Her yol şeridi bir hücre
+RECONNECT_INTERVAL = 2
+PATH_UPDATE_INTERVAL = 1.5
+MAX_NODES = 8000  # A* düğüm sınırı
+THINKING_TIME = 0.5  # Engel sonrası düşünme süresi (saniye, daha kısa)
+
+# === A* Algoritması ===
+class Node:
+    def __init__(self, pos, g=0, h=0):
+        self.pos = pos
+        self.g = g
+        self.h = h
+        self.f = g + h
+        self.parent = None
+
+    def __lt__(self, other):
+        return self.f < other.f
+
+def heuristic(a, b):
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+def a_star(grid, start, goal):
+    start_time = time.time()
+    rows, cols = len(grid), len(grid[0])
+    open_set = PriorityQueue()
+    start_node = Node(start)
+    open_set.put((0, start_node))
+    visited = set()
+    node_count = 0
+
+    while not open_set.empty():
+        if node_count > MAX_NODES:
+            logging.warning("A* maksimum düğüm sayısına ulaştı!")
+            print("[-] A* maksimum düğüm sayısına ulaştı!")
+            return []
+
+        _, current = open_set.get()
+        if current.pos == goal:
+            path = []
+            while current:
+                path.append(current.pos)
+                current = current.parent
+            duration = time.time() - start_time
+            logging.debug(f"Rota bulundu: {len(path)} düğüm, Süre: {duration:.2f} sn")
+            print(f"[DEBUG] Rota bulundu: {len(path)} düğüm, Süre: {duration:.2f} sn")
+            return path[::-1]
+
+        visited.add(current.pos)
+        x, y = current.pos
+        neighbors = [(x, y-1), (x, y+1), (x-1, y), (x+1, y), 
+                     (x-1, y-1), (x-1, y+1), (x+1, y-1), (x+1, y+1)]
+        for nx, ny in neighbors:
+            if 0 <= nx < cols and 0 <= ny < rows and grid[ny][nx] == 1 and (nx, ny) not in visited:
+                g = current.g + (1.2 if abs(nx-x) + abs(ny-y) == 2 else 1)  # Çapraz maliyet düşürüldü
+                h = heuristic((nx, ny), goal)
+                neighbor = Node((nx, ny), g, h)
+                neighbor.parent = current
+                open_set.put((neighbor.f, neighbor))
+                node_count += 1
+    duration = time.time() - start_time
+    logging.debug(f"Rota bulunamadı! Başlangıç: {start}, Hedef: {goal}, Süre: {duration:.2f} sn")
+    print(f"[DEBUG] Rota bulunamadı! Başlangıç: {start}, Hedef: {goal}, Süre: {duration:.2f} sn")
+    return []
+
+# === Grid Gösterimi ===
+def print_grid_around_obstacle(grid, grid_x, grid_y, size=5):
+    rows, cols = len(grid), len(grid[0])
+    print("[GRID DURUMU] Kırmızı nokta etrafındaki hücreler:")
+    for y in range(max(0, grid_y - size), min(rows, grid_y + size + 1)):
+        row = ""
+        for x in range(max(0, grid_x - size), min(cols, grid_x + size + 1)):
+            row += f"{grid[y][x]} "
+        print(f"Satır {y}: {row}")
+    logging.debug(f"Grid durumu yazdırıldı: Merkez=({grid_x}, {grid_y})")
+
+# === SETUP SOCKET ===
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind((HOST, PORT))
+server.listen(1)
+server.setblocking(False)
+logging.info(f"Dinleniyor: {HOST}:{PORT}")
+print(f"[+] Dinleniyor: {HOST}:{PORT}")
+
+# Initialize connection variables
+conn = None
+addr = None
+last_reconnect_attempt = 0
+
+# === SETUP PYGAME ===
+pygame.init()
+screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
+pygame.display.set_caption("Unity Araba Konumu")
+clock = pygame.time.Clock()
+font = pygame.font.SysFont(None, 24)
+
+# === OPEN CV ile Harita İşleme ===
+def process_map_image(image_path):
+    img = cv2.imread(image_path)
+    if img is None:
+        logging.error("map.jpg yüklenemedi!")
+        print("[-] map.jpg yüklenemedi!")
+        return None, [], [], None
+
+    img = cv2.resize(img, (WINDOW_WIDTH, WINDOW_HEIGHT))
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    road_threshold = 50
+    _, road_mask = cv2.threshold(gray, road_threshold, 255, cv2.THRESH_BINARY_INV)
+    _, obstacle_mask = cv2.threshold(gray, road_threshold, 255, cv2.THRESH_BINARY)
+
+    cv2.imwrite("roads.jpg", road_mask)
+    cv2.imwrite("obstacles.jpg", obstacle_mask)
+    logging.info("Maskeler kaydedildi: roads.jpg, obstacles.jpg")
+    print("[+] Maskeler kaydedildi: roads.jpg, obstacles.jpg")
+
+    grid = [[0] * (WINDOW_WIDTH // GRID_SIZE) for _ in range(WINDOW_HEIGHT // GRID_SIZE)]
+    for y in range(0, WINDOW_HEIGHT, GRID_SIZE):
+        for x in range(0, WINDOW_WIDTH, GRID_SIZE):
+            if road_mask[y, x] > 0:
+                grid[y // GRID_SIZE][x // GRID_SIZE] = 1
+
+    road_cells = sum(row.count(1) for row in grid)
+    logging.debug(f"Grid boyutu: {len(grid)}x{len(grid[0])}, Yol hücreleri: {road_cells}")
+    print(f"[DEBUG] Grid boyutu: {len(grid)}x{len(grid[0])}, Yol hücreleri: {road_cells}")
+
+    path = []
+    path_pixels = []
+    gray_rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+    img_surface = pygame.surfarray.make_surface(np.transpose(gray_rgb, (1, 0, 2)))
+
+    road_pixels = np.sum(road_mask > 0)
+    obstacle_pixels = np.sum(obstacle_mask > 0)
+    logging.debug(f"Yol pikselleri: {road_pixels}, Engel pikselleri: {obstacle_pixels}")
+    print(f"[DEBUG] Yol pikselleri: {road_pixels}, Engel pikselleri: {obstacle_pixels}")
+
+    return img_surface, path_pixels, grid, road_mask
+
+# Harita yükleme
+background, path_pixels, grid, road_mask = process_map_image("map.jpg")
+if background is None:
+    logging.warning("Siyah arka plan kullanılıyor.")
+    print("[-] Siyah arka plan kullanılıyor.")
+    background = pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT))
+    background.fill((0, 0, 0))
+    path_pixels = []
+    grid = [[0] * (WINDOW_WIDTH // GRID_SIZE) for _ in range(WINDOW_HEIGHT // GRID_SIZE)]
+    road_mask = np.zeros((WINDOW_HEIGHT, WINDOW_WIDTH), dtype=np.uint8)
+
+def map_coordinates(unity_x, unity_z):
+    norm_x = (unity_x - UNITY_X_MIN) / (UNITY_X_MAX - UNITY_X_MIN)
+    norm_z = (unity_z - UNITY_Z_MIN) / (UNITY_Z_MAX - UNITY_Z_MIN)
+    norm_x = max(0, min(1, norm_x))
+    norm_z = max(0, min(1, norm_z))
+    pixel_x = int(norm_x * WINDOW_WIDTH)
+    pixel_z = int((1 - norm_z) * WINDOW_HEIGHT)
+    return pixel_x, pixel_z
+
+def send_path_to_unity(conn, path_pixels):
+    if conn is None:
+        logging.warning("Bağlantı yok, rota gönderilemedi!")
+        print("[-] Bağlantı yok, rota gönderilemedi!")
+        return False
+    try:
+        path_str = ";".join(f"{x:.2f},{y:.2f}" for x, y in path_pixels)
+        message = f"PATH:{path_str}\n"
+        conn.send(message.encode('utf-8'))
+        logging.debug(f"Rota gönderildi: {len(path_pixels)} nokta")
+        print(f"[+] Rota gönderildi: {len(path_pixels)} nokta")
+        return True
+    except Exception as e:
+        logging.error(f"Rota gönderme hatası: {e}")
+        print(f"[-] Rota gönderme hatası: {e}")
+        return False
+
+def mark_obstacle(grid, pixel_x, pixel_z, forward_x, forward_z):
+    angle = math.atan2(forward_z, forward_x)
+    offset_distance = 20  # Daha erken dönüş için mesafe düşürüldü
+    obs_x = pixel_x + math.cos(angle) * offset_distance
+    obs_y = pixel_z - math.sin(angle) * offset_distance
+    grid_x, grid_y = int(obs_x // GRID_SIZE), int(obs_y // GRID_SIZE)
+    
+    # Aynı grid hücresinde zaten engel varsa işaretleme
+    if any(int(obs_x // GRID_SIZE) == grid_x and int(obs_y // GRID_SIZE) == grid_y for obs_x, obs_y in obstacle_pixels):
+        logging.debug(f"Grid[{grid_y}][{grid_x}] zaten engel, tekrar işaretlenmedi")
+        print(f"[DEBUG] Grid[{grid_y}][{grid_x}] zaten engel, tekrar işaretlenmedi")
+        return obstacle_distance
+
+    if 0 <= grid_y < len(grid) and 0 <= grid_x < len(grid[0]):
+        distance = math.sqrt((obs_x - pixel_x)**2 + (obs_y - pixel_z)**2)
+        logging.debug(f"Kırmızı nokta mesafesi: {distance:.2f} piksel")
+        print(f"[DEBUG] Kırmızı nokta mesafesi: {distance:.2f} piksel")
+        
+        # Sadece kırmızı noktanın hücresini kapat
+        grid[grid_y][grid_x] = 0
+        logging.debug(f"Grid[{grid_y}][{grid_x}] yasaklı yol olarak işaretlendi")
+        print(f"[DEBUG] Grid[{grid_y}][{grid_x}] yasaklı yol olarak işaretlendi")
+        
+        # Grid durumunu göster
+        print_grid_around_obstacle(grid, grid_x, grid_y)
+        
+        obstacle_pixels.append((obs_x, obs_y))
+        logging.debug(f"Kırmızı nokta: ({obs_x:.2f}, {obs_y:.2f})")
+        print(f"[DEBUG] Kırmızı nokta: ({obs_x:.2f}, {obs_y:.2f})")
+        return distance
+    return 0
+
+# Variables
+unity_x, unity_y, unity_z = 0, 0, 0
+forward_x, forward_z = 0, 0
+last_pixel_x, last_pixel_z = 0, 0
+running = True
+goal_pos = None
+goal_pixel = None
+path = []
+path_pixels = []
+last_path_time = 0
+force_repath = False
+obstacle_pixels = []
+obstacle_distance = 0
+thinking = False
+thinking_start_time = 0
+
+while running:
+    clock.tick(60)
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:  # Sadece sol tık
+            x, y = pygame.mouse.get_pos()
+            grid_x, grid_y = x // GRID_SIZE, y // GRID_SIZE
+            if (0 <= grid_y < len(grid) and 0 <= grid_x < len(grid[0]) and 
+                grid[grid_y][grid_x] == 1 and road_mask[y, x] > 0):
+                goal_pos = (grid_x, grid_y)
+                goal_pixel = (x, y)
+                force_repath = True
+                thinking = False  # Yeni hedefte düşünmeyi sıfırla
+                logging.debug(f"Yeni hedef: {goal_pos}, Piksel: ({x}, {y})")
+                print(f"[DEBUG] Yeni hedef: {goal_pos}, Piksel: ({x}, {y})")
+            else:
+                logging.debug(f"Tıklanan nokta yol üzerinde değil: Grid=({grid_x}, {grid_y})")
+                print(f"[DEBUG] Tıklanan nokta yol üzerinde değil: Grid=({grid_x}, {grid_y})")
+
+    if conn is None and time.time() - last_reconnect_attempt > RECONNECT_INTERVAL:
+        try:
+            conn, addr = server.accept()
+            conn.setblocking(False)
+            logging.info(f"Bağlandı: {addr}")
+            print(f"[+] Bağlandı: {addr}")
+        except BlockingIOError:
+            pass
+        except Exception as e:
+            logging.error(f"Bağlantı hatası: {e}")
+            print(f"[-] Bağlantı hatası: {e}")
+            last_reconnect_attempt = time.time()
+
+    if conn is not None:
+        try:
+            data = conn.recv(1024)
+            if not data:
+                logging.warning("Client koptu")
+                print("[-] Client koptu")
+                conn.close()
+                conn = None
+                addr = None
+                continue
+            try:
+                messages = data.decode('utf-8').splitlines()
+                for decoded in messages:
+                    decoded = decoded.strip()
+                    if not decoded:
+                        continue
+                    logging.debug(f"Gelen veri: '{decoded}'")
+                    print(f"[DEBUG] Gelen veri: '{decoded}'")
+                    if decoded == "1":
+                        logging.info("Çarpışma sinyali alındı, engel işaretleniyor!")
+                        print("[+] Çarpışma sinyali alındı, engel işaretleniyor!")
+                        pixel_x, pixel_z = map_coordinates(unity_x, unity_z)
+                        distance = mark_obstacle(grid, pixel_x, pixel_z, forward_x, forward_z)
+                        if distance > 0:  # Yeni engel işaretlendiyse
+                            obstacle_distance = distance
+                            thinking = True
+                            thinking_start_time = time.time()
+                            print("[INFO] Yeni rota hesaplanıyor...")
+                            force_repath = True
+                    elif decoded == "REQUEST_PATH":
+                        logging.info("Yeni rota talebi alındı!")
+                        print("[+] Yeni rota talebi alındı!")
+                        force_repath = True
+                    elif decoded.startswith("POS:"):
+                        _, coords = decoded.split(":", 1)
+                        if coords.count(',') == 4:
+                            x_str, y_str, z_str, fx_str, fz_str = coords.split(',')
+                            unity_x, unity_y, unity_z = float(x_str), float(y_str), float(z_str)
+                            forward_x, forward_z = float(fx_str), float(fz_str)
+                            logging.debug(f"Koordinat: X={unity_x:.2f}, Y={unity_y:.2f}, Z={unity_z:.2f}, Yön: ({forward_x:.2f}, {forward_z:.2f})")
+                            print(f"[+] Koordinat: X={unity_x:.2f}, Y={unity_y:.2f}, Z={unity_z:.2f}, Yön: ({forward_x:.2f}, {forward_z:.2f})")
+                        else:
+                            logging.warning(f"Geçersiz koordinat: {decoded}")
+                            print(f"[-] Geçersiz koordinat: {decoded}")
+                    else:
+                        logging.warning(f"Geçersiz veri: {decoded}")
+                        print(f"[-] Geçersiz veri: {decoded}")
+            except UnicodeDecodeError:
+                logging.error("Kodlama hatası: Geçersiz veri alındı")
+                print("[-] Kodlama hatası: Geçersiz veri alındı")
+        except BlockingIOError:
+            pass
+        except Exception as e:
+            logging.error(f"Hata: {e}")
+            print(f"[-] Hata: {e}")
+            conn.close()
+            conn = None
+            addr = None
+
+    pixel_x, pixel_z = map_coordinates(unity_x, unity_z)
+    current_time = time.time()
+    if goal_pos is not None and force_repath and not thinking:
+        logging.debug(f"Rota yenileme tetiklendi! force_repath={force_repath}")
+        print(f"[DEBUG] Rota yenileme tetiklendi! force_repath={force_repath}")
+        start_pos = (pixel_x // GRID_SIZE, pixel_z // GRID_SIZE)
+        grid_copy = copy.deepcopy(grid)
+        if 0 <= start_pos[1] < len(grid_copy) and 0 <= start_pos[0] < len(grid_copy[0]) and grid_copy[start_pos[1]][start_pos[0]] == 1:
+            path = a_star(grid_copy, start_pos, goal_pos)
+            path_pixels = [(x * GRID_SIZE + GRID_SIZE // 2, y * GRID_SIZE + GRID_SIZE // 2) for x, y in path]
+            last_path_time = current_time
+            force_repath = False
+            logging.debug(f"Yeni rota: Başlangıç={start_pos}, Hedef={goal_pos}, Uzunluk={len(path)}")
+            print(f"[DEBUG] Yeni rota: Başlangıç={start_pos}, Hedef={goal_pos}, Uzunluk={len(path)}")
+            if path_pixels:
+                if send_path_to_unity(conn, path_pixels):
+                    print(f"[INFO] Yeni rota başarıyla gönderildi!")
+                else:
+                    print(f"[ERROR] Yeni rota gönderilemedi!")
+                    conn = None
+                    addr = None
+            else:
+                logging.warning("Rota hesaplanamadı, alternatif başlangıç deneniyor!")
+                print("[-] Rota hesaplanamadı, alternatif başlangıç deneniyor!")
+        else:
+            min_dist = float('inf')
+            nearest_start = start_pos
+            search_range = 30
+            for y in range(max(0, start_pos[1] - search_range), min(len(grid_copy), start_pos[1] + search_range)):
+                for x in range(max(0, start_pos[0] - search_range), min(len(grid_copy[0]), start_pos[0] + search_range)):
+                    if grid_copy[y][x] == 1:
+                        dist = abs(x - start_pos[0]) + abs(y - start_pos[1])
+                        if dist < min_dist:
+                            min_dist = dist
+                            nearest_start = (x, y)
+            if nearest_start != start_pos:
+                path = a_star(grid_copy, nearest_start, goal_pos)
+                path_pixels = [(x * GRID_SIZE + GRID_SIZE // 2, y * GRID_SIZE + GRID_SIZE // 2) for x, y in path]
+                last_path_time = current_time
+                force_repath = False
+                logging.debug(f"En yakın başlangıç: {nearest_start}, Hedef={goal_pos}, Uzunluk={len(path)}")
+                print(f"[DEBUG] En yakın başlangıç: {nearest_start}, Hedef={goal_pos}, Uzunluk={len(path)}")
+                if path_pixels:
+                    if send_path_to_unity(conn, path_pixels):
+                        print(f"[INFO] Alternatif rota başarıyla gönderildi!")
+                    else:
+                        print(f"[ERROR] Alternatif rota gönderilemedi!")
+                        conn = None
+                        addr = None
+                else:
+                    logging.warning("Alternatif başlangıçla rota bulunamadı!")
+                    print("[-] Alternatif başlangıçla rota bulunamadı!")
+            else:
+                logging.warning(f"Başlangıç için yol hücresi bulunamadı! Pixel=({pixel_x}, {pixel_z})")
+                print(f"[DEBUG] Başlangıç için yol hücresi bulunamadı! Pixel=({pixel_x}, {pixel_z})")
+
+    # Düşünme süresi kontrolü
+    if thinking and (current_time - thinking_start_time >= THINKING_TIME):
+        thinking = False
+        force_repath = True  # Düşünme bitti, rota hesapla
+
+    screen.blit(background, (0, 0))
+    for obs_x, obs_y in obstacle_pixels:
+        pygame.draw.rect(screen, (255, 0, 0), (obs_x, obs_y, GRID_SIZE, GRID_SIZE))
+    for i in range(len(path_pixels) - 1):
+        pygame.draw.line(screen, (0, 0, 255), path_pixels[i], path_pixels[i + 1], 7)
+    if goal_pixel is not None:
+        pygame.draw.circle(screen, (0, 255, 0), goal_pixel, 5)
+    pygame.draw.circle(screen, (255, 0, 0), (pixel_x, pixel_z), 10)
+    text_surface = font.render(f"X={unity_x:.2f}, Z={unity_z:.2f}, Engel Mesafesi: {obstacle_distance:.2f}", True, (255, 255, 255))
+    screen.blit(text_surface, (10, WINDOW_HEIGHT - 30))
+    pygame.display.flip()
+    last_pixel_x, last_pixel_z = pixel_x, pixel_z
+
+pygame.quit()
+if conn is not None:
+    conn.close()
+server.close()
+logging.info("Uygulama kapatıldı")
+print("[+] Uygulama kapatıldı") using UnityEngine;
+using System.Net.Sockets;
+using System.Text;
+using System;
+using System.Collections.Generic;
+
+public class PositionSender : MonoBehaviour
+{
+    [SerializeField] private string ip = "127.0.0.1";
+    [SerializeField] private int port = 5000;
+    [SerializeField] private float sendInterval = 0.1f;
+    [SerializeField] private float boundaryThreshold = 0.1f;
+    [SerializeField] private float moveSpeed = 10f;  // Daha hızlı hareket
+    [SerializeField] private float rotationSpeed = 10f;  // Daha hızlı dönüş
+
+    private TcpClient client;
+    private NetworkStream stream;
+    private Vector3 lastPosition;
+    private float timer;
+    private bool isConnected;
+    private int retryCount = 0;
+    private const int maxRetries = 5;
+    private const float reconnectDelay = 3f;
+    private List<Vector3> pathPoints = new List<Vector3>();
+    private int currentPathIndex = 0;
+    private bool isFollowingPath = false;
+    private bool waitingForNewPath = false;
+    private HashSet<GameObject> detectedObstacles = new HashSet<GameObject>(); // Tekrar eden engelleri takip et
+
+    // Sabit değerler (Python koduyla uyumlu)
+    private const float UNITY_X_MIN = -500f;
+    private const float UNITY_X_MAX = 500f;
+    private const float UNITY_Z_MIN = -500f;
+    private const float UNITY_Z_MAX = 500f;
+    private const float WINDOW_WIDTH = 800f;
+    private const float WINDOW_HEIGHT = 600f;
+
+    void Start()
+    {
+        ConnectToServer();
+    }
+
+    void Update()
+    {
+        if (!isConnected) return;
+
+        timer += Time.deltaTime;
+        if (timer >= sendInterval)
+        {
+            timer = 0f;
+            SendPosition();
+            ReceivePathData();
+        }
+
+        if (isFollowingPath && pathPoints.Count > 0 && currentPathIndex < pathPoints.Count && !waitingForNewPath)
+        {
+            MoveToNextPoint();
+        }
+        else if (!isFollowingPath || waitingForNewPath)
+        {
+            Debug.Log("[DURDU] Rota tamamlandı veya yeni rota bekleniyor.");
+            SendPathRequest();
+        }
+    }
+
+    void ConnectToServer()
+    {
+        if (retryCount >= maxRetries)
+        {
+            Debug.LogError($"[HATA] Maksimum bağlantı deneme sayısına ulaşıldı: {maxRetries}. Python scriptinin çalıştığından emin olun.");
+            return;
+        }
+
+        try
+        {
+            client = new TcpClient();
+            client.Connect(ip, port);
+            client.NoDelay = true;
+            stream = client.GetStream();
+            isConnected = true;
+            retryCount = 0;
+            Debug.Log($"[BAĞLANDI] {ip}:{port}");
+        }
+        catch (SocketException e)
+        {
+            isConnected = false;
+            retryCount++;
+            Debug.LogError($"[BAĞLANTI HATASI] {e.Message} (Deneme: {retryCount}/{maxRetries})");
+            Invoke(nameof(RetryConnect), reconnectDelay);
+        }
+        catch (Exception e)
+        {
+            isConnected = false;
+            retryCount++;
+            Debug.LogError($"[GENEL BAĞLANTI HATASI] {e.Message} (Deneme: {retryCount}/{maxRetries})");
+            Invoke(nameof(RetryConnect), reconnectDelay);
+        }
+    }
+
+    void RetryConnect()
+    {
+        if (!isConnected)
+        {
+            Debug.Log("[TEKRAR DENENİYOR]");
+            ConnectToServer();
+        }
+    }
+
+    void SendPosition()
+    {
+        if (!isConnected || client == null || stream == null || !client.Connected || !stream.CanWrite)
+        {
+            Debug.LogWarning("[UYARI] Bağlantı yok veya soket kapalı, pozisyon gönderilemedi!");
+            isConnected = false;
+            CloseConnection();
+            Invoke(nameof(RetryConnect), reconnectDelay);
+            return;
+        }
+
+        Vector3 pos = transform.position;
+        Vector3 forward = transform.forward;
+
+        if (Mathf.Abs(pos.x - 500f) < boundaryThreshold || Mathf.Abs(pos.x - -500f) < boundaryThreshold)
+        {
+            Debug.Log($"[DEBUG] X sınırda: X={pos.x:F2}");
+        }
+        if (Mathf.Abs(pos.z - 500f) < boundaryThreshold || Mathf.Abs(pos.z - -500f) < boundaryThreshold)
+        {
+            Debug.Log($"[DEBUG] Z sınırda: Z={pos.z:F2}");
+        }
+
+        if (Vector3.Distance(pos, lastPosition) > 0.001f)
+        {
+            string message = $"POS:{pos.x:F2},{pos.y:F2},{pos.z:F2},{forward.x:F2},{forward.z:F2}\n";
+            try
+            {
+                byte[] data = Encoding.ASCII.GetBytes(message);
+                stream.Write(data, 0, data.Length);
+                stream.Flush();
+                lastPosition = pos;
+                Debug.Log($"[GÖNDERİLDİ] {message.Trim()}");
+            }
+            catch (Exception e)
+            {
+                isConnected = false;
+                Debug.LogError($"[GÖNDERME HATASI] {e.Message} at SendPosition");
+                CloseConnection();
+                Invoke(nameof(RetryConnect), reconnectDelay);
+            }
+        }
+    }
+
+    void ReceivePathData()
+    {
+        if (!isConnected || client == null || stream == null || !client.Connected || !stream.CanRead)
+            return;
+
+        try
+        {
+            if (stream.DataAvailable)
+            {
+                byte[] buffer = new byte[1024];
+                int bytesRead = stream.Read(buffer, 0, buffer.Length);
+                string message = Encoding.ASCII.GetString(buffer, 0, bytesRead).Trim();
+                Debug.Log($"[ALINDI] {message}");
+
+                if (message.StartsWith("PATH:"))
+                {
+                    pathPoints.Clear();
+                    currentPathIndex = 0;
+                    string pathData = message.Substring(5);
+                    string[] points = pathData.Split(';');
+                    foreach (string point in points)
+                    {
+                        string[] coords = point.Split(',');
+                        if (coords.Length == 2 && float.TryParse(coords[0], out float x) && float.TryParse(coords[1], out float z))
+                        {
+                            float unityX = (x / WINDOW_WIDTH) * (UNITY_X_MAX - UNITY_X_MIN) + UNITY_X_MIN;
+                            float unityZ = ((WINDOW_HEIGHT - z) / WINDOW_HEIGHT) * (UNITY_Z_MAX - UNITY_Z_MIN) + UNITY_Z_MIN;
+                            pathPoints.Add(new Vector3(unityX, transform.position.y, unityZ));
+                        }
+                    }
+                    isFollowingPath = true;
+                    waitingForNewPath = false;
+                    Debug.Log($"[ROTA ALINDI] {pathPoints.Count} nokta");
+                }
+                else
+                {
+                    Debug.LogWarning($"[UYARI] Beklenmeyen mesaj: {message}");
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"[ALMA HATASI] {e.Message}");
+            isConnected = false;
+            CloseConnection();
+            Invoke(nameof(RetryConnect), reconnectDelay);
+        }
+    }
+
+    void MoveToNextPoint()
+    {
+        Vector3 targetPoint = pathPoints[currentPathIndex];
+        Vector3 direction = (targetPoint - transform.position).normalized;
+        transform.position = Vector3.MoveTowards(transform.position, targetPoint, moveSpeed * Time.deltaTime);
+
+        if (Vector3.Distance(transform.position, targetPoint) < 0.1f)
+        {
+            currentPathIndex++;
+            if (currentPathIndex >= pathPoints.Count)
+            {
+                isFollowingPath = false;
+                Debug.Log("[ROTA TAMAMLANDI]");
+                SendPathRequest();
+            }
+        }
+
+        if (direction.sqrMagnitude > 0.01f)
+        {
+            Quaternion targetRotation = Quaternion.LookRotation(direction);
+            transform.rotation = Quaternion.Slerp(transform.rotation, targetRotation, rotationSpeed * Time.deltaTime);
+        }
+    }
+
+    void SendPathRequest()
+    {
+        if (!isConnected || client == null || stream == null || !client.Connected || !stream.CanWrite)
+        {
+            Debug.LogWarning("[UYARI] Bağlantı yok veya soket kapalı, rota talebi gönderilemedi!");
+            isConnected = false;
+            CloseConnection();
+            Invoke(nameof(RetryConnect), reconnectDelay);
+            return;
+        }
+
+        string message = "REQUEST_PATH\n";
+        try
+        {
+            byte[] data = Encoding.ASCII.GetBytes(message);
+            stream.Write(data, 0, data.Length);
+            stream.Flush();
+            Debug.Log("[GÖNDERİLDİ] Yeni rota talebi");
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"[ROTA TALEP HATASI] {e.Message}");
+            isConnected = false;
+            CloseConnection();
+            Invoke(nameof(RetryConnect), reconnectDelay);
+        }
+    }
+
+    void OnTriggerEnter(Collider other)
+    {
+        Debug.Log($"[TRIGGER TEST] Çarpılan obje: {other.gameObject.name}, Tag: {other.gameObject.tag}");
+        if (other.gameObject.CompareTag("Obstacle") && !detectedObstacles.Contains(other.gameObject))
+        {
+            Debug.Log("[TRIGGER] Yeni engelle çarpışma tespit edildi!");
+            detectedObstacles.Add(other.gameObject); // Engeli kaydet
+            pathPoints.Clear();
+            currentPathIndex = 0;
+            isFollowingPath = false;
+            waitingForNewPath = true;
+            SendCollisionSignal();
+        }
+        else if (detectedObstacles.Contains(other.gameObject))
+        {
+            Debug.Log($"[UYARI] Zaten bilinen engel: {other.gameObject.name}, sinyal gönderilmedi.");
+        }
+    }
+
+    void SendCollisionSignal()
+    {
+        if (!isConnected || client == null || stream == null || !client.Connected || !stream.CanWrite)
+        {
+            Debug.LogWarning("[UYARI] Bağlantı yok veya soket kapalı, çarpışma sinyali gönderilemedi!");
+            isConnected = false;
+            CloseConnection();
+            Invoke(nameof(RetryConnect), reconnectDelay);
+            return;
+        }
+
+        string message = "1\n";
+        try
+        {
+            byte[] data = Encoding.ASCII.GetBytes(message);
+            stream.Write(data, 0, data.Length);
+            stream.Flush();
+            Debug.Log("[GÖNDERİLDİ] Çarpışma sinyali: 1");
+            SendPathRequest();
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"[ÇARPMA GÖNDERME HATASI] {e.Message} at SendCollisionSignal");
+            isConnected = false;
+            CloseConnection();
+            Invoke(nameof(RetryConnect), reconnectDelay);
+        }
+    }
+
+    void CloseConnection()
+    {
+        try
+        {
+            stream?.Close();
+            client?.Close();
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"[KAPATMA HATASI] {e.Message}");
+        }
+        finally
+        {
+            stream = null;
+            client = null;
+            isConnected = false;
+        }
+    }
+
+    void OnApplicationQuit()
+    {
+        CloseConnection();
+        Debug.Log("[KAPATILDI] Bağlantı sonlandı.");
+    }
+
+    void OnDestroy()
+    {
+        OnApplicationQuit();
+    }
+} bakleri fizle vr dsha da profosunel yap ve rota çizmede engel bulursa yanindan grçmrk yerine tam bir rota çizsin yani uzaktsan bulsun yeni bir tag açalim eger bu tagli bir engeelle gorurse ona uzaktan bir rota çizsin anladin mi simdi kulandigimiz rota yanindan giçiyor ben bunla yol falan kapatcam
