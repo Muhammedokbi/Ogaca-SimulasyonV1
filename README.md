@@ -1,7 +1,7 @@
 
 # 2025 Robotaksi Simülasyonu Başlatma Kılavuzu
 
-Bu belge, 2025 Robotaksi simülasyonunu başlatmak için gerekli adımları, dosya yapılarını ve bağımlılıkları açıklamaktadır. Simülasyonun çalışması için tüm CMD komutlarının açık olması ve dosyaların doğru şekilde yapılandırılmış olması gerekmektedir. Animasyonun aktif olması durumunda simülasyon, animasyon modunda çalışır.
+Bu belge, 2025 Robotaksi simülasyonunu başlatmak için gerekli adımları, dosya yapılarını ve bağımlılıkları açıklamaktadır. Simülasyonun çalışması için tüm CMD komutlarının açık olması ve dosyaların doğru şekilde yapılandırılmış olması gerekmektedir. Animasyonun aktif olması durumunda simülasyon, animasyon modunda çalışırr.
 
 ---
 
